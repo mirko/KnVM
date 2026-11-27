@@ -1,0 +1,139 @@
+# Tests on every push and pull request. Firmware images are built for version
+# tags (v*) and for manual runs; a tag also creates a release with the images.
+name: firmware
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # MicroPython release the firmware is built from, and the ESP-IDF version
+  # that release recommends (ports/esp32/README.md).
+  MICROPYTHON_VERSION: v1.29.0
+  IDF_VER: v5.5.2
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - run: pip install pytest microdot
+      - run: pytest tests
+
+  esp32:
+    name: ${{ matrix.name }}
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ESP32_GENERIC_S3
+            board: BOARD=ESP32_GENERIC_S3
+          - name: ESP32_GENERIC_S3-SPIRAM_OCT
+            board: BOARD=ESP32_GENERIC_S3 BOARD_VARIANT=SPIRAM_OCT
+          - name: ESP32_GENERIC_S2
+            board: BOARD=ESP32_GENERIC_S2
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: app
+          submodules: true
+      - uses: actions/checkout@v7
+        with:
+          repository: micropython/micropython
+          ref: ${{ env.MICROPYTHON_VERSION }}
+          path: micropython
+      - name: Cache ESP-IDF
+        id: idf
+        uses: actions/cache@v6
+        with:
+          path: |
+            micropython/esp-idf
+            ~/.espressif
+          key: esp-idf-${{ env.IDF_VER }}
+      - name: Install ESP-IDF
+        if: steps.idf.outputs.cache-hit != 'true'
+        working-directory: micropython
+        run: tools/ci.sh esp32_idf_setup
+      - name: Build
+        working-directory: micropython
+        run: |
+          source esp-idf/export.sh
+          make -j"$(nproc)" -C mpy-cross
+          make -C ports/esp32 ${{ matrix.board }} submodules
+          # No BUILD= here: a variable given on the command line is passed on
+          # to the make run that builds mpy-cross, which would then build in
+          # the firmware's directory.
+          make -j"$(nproc)" -C ports/esp32 ${{ matrix.board }} \
+            FROZEN_MANIFEST="$GITHUB_WORKSPACE/app/manifest.py"
+          cp "ports/esp32/build-${{ matrix.name }}/firmware.bin" \
+            "$GITHUB_WORKSPACE/esp-hid-keyboard-${{ matrix.name }}.bin"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware-${{ matrix.name }}
+          path: esp-hid-keyboard-*.bin
+          if-no-files-found: error
+
+  rp2:
+    name: ${{ matrix.board }}
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [RPI_PICO_W, RPI_PICO2_W]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: app
+          submodules: true
+      - uses: actions/checkout@v7
+        with:
+          repository: micropython/micropython
+          ref: ${{ env.MICROPYTHON_VERSION }}
+          path: micropython
+      - name: Install toolchain
+        working-directory: micropython
+        run: tools/ci.sh rp2_setup
+      - name: Build
+        working-directory: micropython
+        run: |
+          make -j"$(nproc)" -C mpy-cross
+          make -C ports/rp2 BOARD=${{ matrix.board }} submodules
+          make -j"$(nproc)" -C ports/rp2 BOARD=${{ matrix.board }} \
+            FROZEN_MANIFEST="$GITHUB_WORKSPACE/app/manifest.py"
+          cp "ports/rp2/build-${{ matrix.board }}/firmware.uf2" \
+            "$GITHUB_WORKSPACE/esp-hid-keyboard-${{ matrix.board }}.uf2"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware-${{ matrix.board }}
+          path: esp-hid-keyboard-*.uf2
+          if-no-files-found: error
+
+  release:
+    needs: [esp32, rp2]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: firmware
+          merge-multiple: true
+      - name: Checksums
+        working-directory: firmware
+        run: sha256sum esp-hid-keyboard-* > SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" firmware/* \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

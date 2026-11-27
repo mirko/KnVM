@@ -24,6 +24,15 @@ def test_index(kbd):
     assert b"WebSocket" in res.body
 
 
+def test_index_from_frozen_page(kbd, monkeypatch):
+    from kbd import web
+
+    monkeypatch.setattr(web, "PAGE", b"<!doctype html><title>frozen</title>")
+    res = run(client(kbd).get("/"))
+    assert res.status_code == 200 and "text/html" in res.headers["Content-Type"]
+    assert res.body == b"<!doctype html><title>frozen</title>"
+
+
 def test_status(kbd):
     kbd.leds = 2
     res = run(client(kbd).get("/api/status"))

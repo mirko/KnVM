@@ -10,6 +10,11 @@ from .layouts import LAYOUTS
 from .pointer import parse_mouse
 from .term import Terminal, parse_chords
 
+try:
+    from .page import PAGE  # firmware builds: the page as a frozen module
+except ImportError:
+    PAGE = None  # the page is the file www/index.html
+
 # Bodies are read from the socket in pieces while typing, never as a whole.
 Request.max_body_length = 0
 Request.max_content_length = 1024 * 1024
@@ -46,7 +51,9 @@ def create(kbd, mouse, cfg):
 
     @app.get("/")
     async def index(request):
-        return send_file("www/index.html")
+        if PAGE is None:
+            return send_file("www/index.html")
+        return PAGE, 200, {"Content-Type": "text/html; charset=UTF-8"}
 
     @app.get("/api/status")
     async def status(request):

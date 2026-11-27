@@ -47,6 +47,14 @@ on an ESP32-S3 (N16R8) with MicroPython 1.29.0.
 
 ## Easiest to flash a pre-built firmware file. Mind, when flashing and running the pre-compiled firmware image, that it creates an WiFi-AP with default credentials on startup.
 
+The images are attached to the
+[releases](../../releases); for an ESP32-S3:
+
+    esptool --chip esp32s3 write-flash 0 esp-hid-keyboard-ESP32_GENERIC_S3-SPIRAM_OCT.bin
+
+Which file fits which board, the other boards' commands and how to change
+the settings of a flashed image: [docs/NOTES.md](docs/NOTES.md#firmware-images).
+
 ## Manual installation on already MicroPython (>=1.25) running SoC/board:
 
     mpremote mip install usb-device-keyboard
