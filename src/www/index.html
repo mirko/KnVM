@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KnVM</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; background: #111; color: #ddd;
+         font: 14px/1.4 ui-monospace, Menlo, Consolas, monospace; }
+  header { display: flex; gap: 1em; align-items: center; padding: .4em .8em;
+           background: #222; flex-wrap: wrap; }
+  #state.ok { color: #7c7; } #state.bad { color: #e77; }
+  select { background: #111; color: inherit; border: 1px solid #555; font: inherit; }
+  #screen { flex: 1; margin: 0; padding: .8em; overflow-y: auto; white-space: pre-wrap;
+            word-break: break-all; cursor: text; }
+  #screen:focus-within { outline: 1px solid #555; outline-offset: -1px; }
+  #screen i { color: #888; font-style: normal; }
+  #in { position: absolute; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0;
+        resize: none; }
+  #cursor { background: #ddd; }
+  #screen:not(:focus-within) #cursor { background: none; outline: 1px solid #888; }
+  body.line #cursor { display: none; }
+  body.mouse #screen, #pad, #padbuttons { display: none; }
+  body.mouse #pad { display: flex; flex: 1; align-items: center; justify-content: center;
+                    text-align: center; color: #888; touch-action: none; user-select: none;
+                    -webkit-user-select: none; cursor: crosshair; }
+  #pad.locked { outline: 1px solid #7c7; outline-offset: -1px; }
+  body.mouse #padbuttons { display: flex; gap: 1px; background: #222; touch-action: none;
+                           user-select: none; -webkit-user-select: none; }
+  #padbuttons button { flex: 1; padding: 1em 0; }
+  #padbuttons button.down { background: #555; }
+  #lineform { display: flex; gap: .8em; align-items: center; padding: .4em .8em; background: #222; }
+  #lineform[hidden] { display: none; }
+  #line { flex: 1; min-width: 0; background: #111; color: inherit; border: 1px solid #555;
+          padding: .3em; font: inherit; }
+  #line:read-only { color: #888; }
+  button { background: #333; color: inherit; border: 1px solid #555; font: inherit; padding: .3em .8em; }
+</style>
+</head>
+<body>
+<header>
+  <span id="state" class="bad">connecting</span>
+  <label>layout <select id="layout"></select></label>
+  <span>
+    <label><input type="radio" name="mode" value="live" checked> live</label>
+    <label><input type="radio" name="mode" value="line"> line</label>
+    <label id="mouseopt" hidden><input type="radio" name="mode" value="mouse"> mouse</label>
+  </span>
+  <span id="leds"></span>
+  <span id="msg"></span>
+</header>
+<div id="screen"><span id="log"></span><span id="cursor">&nbsp;</span><textarea id="in"
+  autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea></div>
+<div id="pad"><span id="padhint">drag: move &middot; tap: left click &middot; two fingers: scroll, tap for right click<br>
+  mouse: click here to capture it, Esc to release</span></div>
+<div id="padbuttons">
+  <button data-button="1">Left</button><button data-button="4">Middle</button><button data-button="2">Right</button>
+</div>
+<form id="lineform" hidden>
+  <input id="line" type="text" placeholder="sent on Enter; Up/Down: previous lines"
+    autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false">
+  <label><input id="enter" type="checkbox" checked> Enter key</label>
+  <button id="sendline">Send</button>
+</form>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const input = $("in"), log = $("log"), view = $("screen");
+const line = $("line"), form = $("lineform");
+let ws, layout = new URLSearchParams(location.search).get("layout");
+let mode = "live";  // live: keys are sent as pressed; line: a line is sent on request
+const sent = [];    // lines sent in line mode, for recall; kept in memory only
+let recall = 0, draft = "";
+
+// Keys without a character: [CSI final] or [CSI number, "~"].
+const SPECIAL = {
+  ArrowUp: "A", ArrowDown: "B", ArrowRight: "C", ArrowLeft: "D", Home: "H", End: "F",
+  F1: "P", F2: "Q", F3: "R", F4: "S", Insert: 2, Delete: 3, PageUp: 5, PageDown: 6,
+  F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F11: 23, F12: 24,
+};
+const CONTROL = { Enter: "\r", Backspace: "\x7f", Tab: "\t", Escape: "\x1b" };
+
+// Terminal byte sequence for a keydown event, or null if the key produces
+// text (which then arrives through the input event).
+function encode(e) {
+  const mod = (e.shiftKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.ctrlKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+  const key = e.key;
+  if (key in SPECIAL) {
+    const s = SPECIAL[key];
+    return typeof s === "number" ? `\x1b[${s};${mod + 1}~` : `\x1b[1;${mod + 1}${s}`;
+  }
+  if (key in CONTROL) {
+    if (key === "Tab" && e.shiftKey) return "\x1b[Z";
+    return (e.altKey ? "\x1b" : "") + CONTROL[key];
+  }
+  if (key.length !== 1 || e.getModifierState("AltGraph")) return null;
+  if (e.ctrlKey) {
+    const c = key.toUpperCase().charCodeAt(0);
+    if (key === " ") return (e.altKey ? "\x1b" : "") + "\0";
+    if (c >= 0x40 && c <= 0x5f) return (e.altKey ? "\x1b" : "") + String.fromCharCode(c & 0x1f);
+    return null;
+  }
+  if (e.altKey || e.metaKey) return "\x1b" + key;
+  return null;
+}
+
+function transmit(data) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    $("msg").textContent = "not connected: input discarded";
+    return false;
+  }
+  // Stay below the server's WebSocket message limit.
+  for (let i = 0; i < data.length; i += 1024) ws.send(data.slice(i, i + 1024));
+  return true;
+}
+
+function send(data, label) {
+  if (!transmit(data)) return;
+  if (label) {
+    const i = document.createElement("i");
+    i.textContent = `<${label}>`;
+    log.append(i);
+    view.scrollTop = view.scrollHeight;
+  } else {
+    show(data);
+  }
+}
+
+function show(text) {
+  log.append(text.replace(/\r/g, "\n"));
+  view.scrollTop = view.scrollHeight;
+}
+
+// Remove the last n characters of the log, as far as they are plain text.
+function erase(n) {
+  for (let last = log.lastChild; n > 0 && last && last.nodeType === Node.TEXT_NODE; last = log.lastChild) {
+    const cut = Math.min(n, last.length);
+    if (cut === last.length) last.remove();
+    else last.deleteData(last.length - cut, cut);
+    n -= cut;
+  }
+}
+
+function focusInput() {
+  if (mode === "mouse") document.activeElement.blur();
+  else (mode === "live" ? input : line).focus();
+}
+
+// Text input. The textarea keeps what was typed, and every change of its
+// content is sent as the difference to what was sent before: characters
+// removed at the end become Backspace, the rest is typed. That way text
+// goes out while an on-screen keyboard or input method is still composing a
+// word, and a correction of that word reaches the host as well.
+//
+// On-screen keyboards do not report Backspace as a key; they delete text.
+// The textarea therefore starts with filler, so that there is always
+// something to delete. The filler consists of line breaks: an input method
+// does not take them for part of a word it could compose again. Leading
+// line breaks are never typed. When their number drops in a deletion while
+// the text is unchanged, that is one Backspace.
+const FILLER = "\n".repeat(100);
+let textSent = "";            // text after the filler that has been sent
+let fill = FILLER.length; // leading line breaks at the last look
+let composing = false;
+let enterAt = 0;          // when Enter was last sent from a keydown event
+let tidyTimer = 0;
+
+function resetInput() {
+  input.value = FILLER;
+  textSent = "";
+  fill = FILLER.length;
+}
+
+function sync(e) {
+  const value = input.value;
+  let lead = 0;
+  while (value[lead] === "\n") lead++;
+  const text = value.slice(lead);
+  const kind = (e && e.inputType) || "";
+  let remove = 0, add = "";
+  if (text !== textSent) {
+    let same = 0;
+    while (same < textSent.length && same < text.length && textSent[same] === text[same]) same++;
+    remove = textSent.length - same;
+    add = text.slice(same).replace(/\r?\n/g, "\r");
+  } else if (lead > fill && (kind === "insertLineBreak" || kind === "insertParagraph")) {
+    add = "\r";         // Enter with no text in front of it
+  } else if (lead < fill && kind.startsWith("delete")) {
+    remove = 1;         // Backspace into the filler
+  }
+  textSent = text;
+  fill = lead;
+  if (add === "\r" && !remove && performance.now() - enterAt < 150) add = "";  // sent from keydown already
+  if ((remove || add) && transmit("\x7f".repeat(remove) + add)) {
+    erase(remove);
+    show(add);
+  }
+  clearTimeout(tidyTimer);
+  if (!composing && (!lead || text.endsWith("\n"))) resetInput();
+  else tidyTimer = setTimeout(tidy, 500);
+}
+
+// Between bursts of input: restore the filler and drop text that is no
+// longer needed for corrections.
+function tidy() {
+  if (composing) return;    // the next input event schedules it again
+  if (fill !== FILLER.length || textSent.length > 200) resetInput();
+}
+
+input.addEventListener("keydown", e => {
+  if (e.isComposing || e.keyCode === 229) return;  // the input method handles the key
+  // Backspace edits the textarea; sync() sends that.
+  if (e.key === "Backspace" && !e.ctrlKey && !e.altKey && !e.metaKey) return;
+  const seq = encode(e);
+  if (seq === null) return;
+  e.preventDefault();
+  const mods = (e.ctrlKey ? "Ctrl-" : "") + (e.altKey ? "Alt-" : "") + (e.metaKey ? "Meta-" : "");
+  if (e.key === "Enter" && !mods) {
+    send(seq);
+    resetInput();
+    enterAt = performance.now();
+  } else {
+    send(seq, mods + (e.shiftKey && e.key.length > 1 ? "Shift-" : "") + e.key);
+  }
+});
+input.addEventListener("input", sync);
+input.addEventListener("compositionstart", () => { composing = true; });
+input.addEventListener("compositionend", () => { composing = false; sync(); });
+// Pasted text is sent as it is, line breaks included.
+input.addEventListener("paste", e => {
+  const text = e.clipboardData && e.clipboardData.getData("text");
+  if (!text) return;
+  e.preventDefault();
+  send(text.replace(/\r?\n/g, "\r"));
+});
+resetInput();
+view.addEventListener("click", () => { if (mode === "live") input.focus(); });
+
+for (const radio of document.querySelectorAll("input[name=mode]")) {
+  radio.addEventListener("change", e => {
+    mode = e.target.value;
+    form.hidden = mode !== "line";
+    document.body.className = mode;
+    resetInput();
+    mouseMode(mode === "mouse");
+    focusInput();
+  });
+}
+
+// Line mode: the line is typed by one request; it is logged once the device
+// confirmed it.
+form.addEventListener("submit", async e => {
+  e.preventDefault();
+  if (line.readOnly) return;
+  const text = line.value, enter = $("enter").checked;
+  if (!text && !enter) return;
+  line.readOnly = true;
+  try {
+    const q = layout ? "?layout=" + encodeURIComponent(layout) : "";
+    const res = await fetch("api/text" + q, { method: "POST", body: text + (enter ? "\r" : "") });
+    const result = await res.json();
+    if (!res.ok) throw new Error(result.error || res.status);
+    show(text + (enter ? "\r" : ""));
+    if (text && sent[sent.length - 1] !== text) sent.push(text);
+    recall = sent.length;
+    line.value = draft = "";
+    $("msg").textContent = result.dropped
+      ? `${result.dropped} character(s) without a key in the layout were skipped` : "";
+  } catch (err) {
+    $("msg").textContent = "not sent: " + err.message;
+  } finally {
+    line.readOnly = false;
+    line.focus();
+  }
+});
+
+line.addEventListener("keydown", e => {
+  if (e.key === "ArrowUp" && recall > 0) {
+    if (recall === sent.length) draft = line.value;
+    line.value = sent[--recall];
+  } else if (e.key === "ArrowDown" && recall < sent.length) {
+    line.value = ++recall === sent.length ? draft : sent[recall];
+  } else {
+    return;
+  }
+  e.preventDefault();
+});
+
+// Mouse mode. Messages to /ws/mouse are reports of 4 signed bytes: buttons
+// (1 left, 2 right, 4 middle), dx, dy, wheel. Movement is collected and sent
+// every MOUSE_INTERVAL ms; button changes are sent at once.
+const MOUSE_INTERVAL = 20, TOUCH_SPEED = 1.5, SCROLL_PX = 25, TAP_MS = 250, TAP_PX = 10;
+const BUTTON = [1, 4, 2];  // PointerEvent.button -> report bit
+const pad = $("pad"), fingers = new Map();
+let mws = null, mtimer = null, held = 0, reported = 0, mdx = 0, mdy = 0, mwheel = 0;
+let tapStart = 0, tapMoved = 0, tapFingers = 0;
+
+function mouseFlush(now) {
+  // now: send although earlier messages are still queued in the browser
+  if (!mws || mws.readyState !== WebSocket.OPEN || (mws.bufferedAmount && !now)) return;
+  // Whole units are sent, the fraction is kept; the margin absorbs rounding
+  // errors of summed fractions.
+  const whole = v => Math.trunc(v + Math.sign(v) * 1e-6);
+  let x = whole(mdx), y = whole(mdy), w = whole(mwheel);
+  if (!x && !y && !w && held === reported) return;
+  mdx -= x; mdy -= y; mwheel -= w;
+  const out = [], clamp = v => Math.max(-127, Math.min(127, v));
+  do {
+    const cx = clamp(x), cy = clamp(y), cw = clamp(w);
+    out.push(held, cx, cy, cw);
+    x -= cx; y -= cy; w -= cw;
+  } while (x || y || w);
+  mws.send(new Int8Array(out));
+  reported = held;
+}
+
+function setButtons(buttons) {
+  if (buttons === held) return;
+  mouseFlush(true);  // movement so far belongs to the previous button state
+  held = buttons;
+  mouseFlush(true);
+}
+
+function click(bit) {
+  setButtons(held | bit);
+  setButtons(held & ~bit);
+}
+
+function mouseMode(on) {
+  if (on && !mws) {
+    const socket = mws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/mouse`);
+    socket.onmessage = m => { try { $("msg").textContent = JSON.parse(m.data).error || ""; } catch (_) {} };
+    socket.onclose = () => {
+      if (mws !== socket) return;
+      mws = null;
+      setTimeout(() => mouseMode(mode === "mouse"), 1000);
+    };
+    reported = 0;  // the device releases all buttons when a connection ends
+    mtimer = mtimer || setInterval(mouseFlush, MOUSE_INTERVAL);
+  } else if (!on && mws) {
+    setButtons(0);
+    const socket = mws;
+    mws = null;
+    socket.close();
+    clearInterval(mtimer);
+    mtimer = null;
+    mdx = mdy = mwheel = 0;
+    fingers.clear();
+    if (document.pointerLockElement === pad) document.exitPointerLock();
+  }
+}
+
+pad.addEventListener("pointerdown", e => {
+  if (e.pointerType === "mouse") {
+    if (document.pointerLockElement !== pad) pad.requestPointerLock();
+    else setButtons(held | (BUTTON[e.button] || 0));
+    return;
+  }
+  pad.setPointerCapture(e.pointerId);
+  if (!fingers.size) { tapStart = e.timeStamp; tapMoved = tapFingers = 0; }
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  tapFingers = Math.max(tapFingers, fingers.size);
+});
+
+pad.addEventListener("pointermove", e => {
+  if (e.pointerType === "mouse") {
+    if (document.pointerLockElement === pad) { mdx += e.movementX; mdy += e.movementY; }
+    return;
+  }
+  const f = fingers.get(e.pointerId);
+  if (!f) return;
+  const dx = e.clientX - f.x, dy = e.clientY - f.y;
+  f.x = e.clientX; f.y = e.clientY;
+  tapMoved += Math.abs(dx) + Math.abs(dy);
+  if (fingers.size === 1) { mdx += dx * TOUCH_SPEED; mdy += dy * TOUCH_SPEED; }
+  else mwheel += dy / fingers.size / SCROLL_PX;  // content follows the fingers
+});
+
+function pointerEnd(e) {
+  if (e.pointerType === "mouse") {
+    if (document.pointerLockElement === pad) setButtons(held & ~(BUTTON[e.button] || 0));
+    return;
+  }
+  if (!fingers.delete(e.pointerId) || fingers.size) return;
+  if (e.type === "pointerup" && e.timeStamp - tapStart < TAP_MS && tapMoved < TAP_PX) click(tapFingers > 1 ? 2 : 1);
+}
+pad.addEventListener("pointerup", pointerEnd);
+pad.addEventListener("pointercancel", pointerEnd);
+pad.addEventListener("contextmenu", e => e.preventDefault());
+pad.addEventListener("wheel", e => {
+  e.preventDefault();
+  mwheel -= e.deltaY / (e.deltaMode ? 3 : 100);  // lines or pixels per notch
+}, { passive: false });
+document.addEventListener("pointerlockchange", () => {
+  const locked = document.pointerLockElement === pad;
+  pad.classList.toggle("locked", locked);
+  if (!locked) setButtons(0);
+});
+
+for (const button of document.querySelectorAll("#padbuttons button")) {
+  const bit = Number(button.dataset.button);
+  const set = (e, down) => {
+    e.preventDefault();
+    if (down) button.setPointerCapture(e.pointerId);
+    button.classList.toggle("down", down);
+    setButtons(down ? held | bit : held & ~bit);
+  };
+  button.addEventListener("pointerdown", e => set(e, true));
+  button.addEventListener("pointerup", e => set(e, false));
+  button.addEventListener("pointercancel", e => set(e, false));
+}
+
+function connect() {
+  const q = layout ? "?layout=" + encodeURIComponent(layout) : "";
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws${q}`);
+  const state = $("state");
+  ws.onopen = () => { state.textContent = "connected"; state.className = "ok"; $("msg").textContent = ""; };
+  ws.onmessage = m => { try { $("msg").textContent = JSON.parse(m.data).error || ""; } catch (_) {} };
+  ws.onclose = e => {
+    state.textContent = "disconnected"; state.className = "bad";
+    if (e.target === ws) setTimeout(connect, 1000);
+  };
+}
+
+async function status() {
+  try {
+    const s = await (await fetch("api/status")).json();
+    const sel = $("layout");
+    if (!sel.options.length) {
+      for (const name of s.layouts) sel.add(new Option(name, name));
+      sel.value = layout || s.layout;
+    }
+    $("mouseopt").hidden = !s.mouse;
+    $("leds").textContent = (s.usb ? "USB ok" : "USB not connected") +
+      (s.leds.caps ? " | CAPS" : "") + (s.leds.num ? " | NUM" : "");
+  } catch (_) {}
+}
+
+$("layout").addEventListener("change", e => {
+  layout = e.target.value;
+  const old = ws;
+  ws = null;
+  old.close();
+  connect();
+  focusInput();
+});
+
+connect();
+status();
+setInterval(status, 5000);
+input.focus();
+</script>
+</body>
+</html>
